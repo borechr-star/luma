@@ -1,0 +1,16 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# build output
+build/
+dist/
+*.manifest
+
+# local scratch
+_*.png
+_*.txt
+*.log
+.tooling/
