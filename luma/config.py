@@ -1,0 +1,59 @@
+"""Small JSON config in %APPDATA%\\Luma."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+APP_DIR_NAME = "Luma"
+FILE_NAME = "config.json"
+
+DEFAULTS = {
+    "levels": {},
+    "last_index": 0,
+    "hotkeys": True,
+    "start_minimized": False,
+}
+
+
+def config_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / APP_DIR_NAME / FILE_NAME
+
+
+class Config:
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = Path(path) if path else config_path()
+        self.data = dict(DEFAULTS)
+        self.load()
+
+    def load(self) -> None:
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                stored = json.load(handle)
+            if isinstance(stored, dict):
+                levels = stored.get("levels")
+                if isinstance(levels, dict):
+                    self.data["levels"] = {str(k): int(v) for k, v in levels.items()
+                                           if isinstance(v, (int, float))}
+                self.data["last_index"] = int(stored.get("last_index", 0) or 0)
+                self.data["hotkeys"] = bool(stored.get("hotkeys", True))
+        except (OSError, ValueError):
+            pass
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "w", encoding="utf-8") as handle:
+                json.dump(self.data, handle, indent=2, ensure_ascii=False)
+        except OSError:
+            pass
+
+    # levels -----------------------------------------------------------
+    def level_for(self, key: str) -> int | None:
+        value = self.data.get("levels", {}).get(key)
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def remember(self, key: str, percent: int) -> None:
+        self.data.setdefault("levels", {})[key] = int(percent)
