@@ -14,6 +14,8 @@ from ..config import Config
 from ..displays import DisplayManager
 from ..hotkeys import HotkeyListener
 from . import theme
+from .flyout import TrayFlyout
+from .tray import TrayIcon
 from .widgets import PillButton, Slider
 
 PRESETS = (25, 50, 75, 100)
@@ -48,11 +50,16 @@ class LumaApp:
         self.root.configure(bg=theme.BG)
         self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         self.root.resizable(False, False)
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.events: "queue.Queue[str]" = queue.Queue()
         self.hotkeys = HotkeyListener(self.events)
         self.hotkey_ok = False
+        self.flyout: TrayFlyout | None = None
+        self.tray: TrayIcon | None = None
+        self.tray_ok = False
+        self.menu: tk.Menu | None = None
+        self._pending_click: tuple[int, int] | None = None
 
         self._build()
         self._apply_window_style()
@@ -63,6 +70,7 @@ class LumaApp:
 
         self._select(self.index, initial=True)
         self._bind_keys()
+        self._init_tray()
         self.root.after(80, self._poll_events)
 
     # ------------------------------------------------------------------
@@ -169,6 +177,111 @@ class LumaApp:
         self.root.bind("<FocusIn>", self._on_focus)
 
     # ------------------------------------------------------------------
+    # tray
+    def _init_tray(self) -> None:
+        try:
+            self.flyout = TrayFlyout(self)
+            self.menu = tk.Menu(
+                self.root, tearoff=0, bg=theme.SURFACE, fg=theme.TEXT,
+                activebackground=theme.SURFACE_HI, activeforeground=theme.TEXT,
+                bd=0, relief="flat", font=(theme.FONT, 9),
+            )
+            self.menu.add_command(label="打开主窗口", command=self.show_main)
+            self.menu.add_command(label="亮度浮窗", command=self._toggle_flyout)
+            self.menu.add_separator()
+            self.menu.add_command(label="恢复 100%", command=lambda: self.set_brightness(100, True))
+            self.menu.add_separator()
+            self.menu.add_command(label="退出 Luma", command=self.quit)
+
+            icon = asset_path("assets", "icon.ico")
+            self.tray = TrayIcon(icon, tooltip=f"Luma · {self.brightness()}%",
+                                 dispatch=lambda action: self.events.put(f"tray-{action}"),
+                                 on_click=lambda x, y: self.events.put(f"click:{x},{y}"))
+            self.tray_ok = self.tray.start()
+        except Exception:
+            self.tray_ok = False
+
+    def _on_global_click(self, x: int, y: int) -> None:
+        """Dismiss the flyout when the user clicks anywhere but the panel or icon."""
+
+        if self.flyout is None or not self.flyout.visible:
+            return
+        left, top, right, bottom = self.flyout.rect()
+        if left <= x <= right and top <= y <= bottom:
+            return
+        if self.tray is not None:
+            tleft, ttop, tright, tbottom = self.tray.tray_rect()
+            if tleft or ttop:
+                if tleft - 8 <= x <= tright + 8 and ttop - 8 <= y <= tbottom + 8:
+                    return
+        # Wait a beat: a click on the tray icon also produces a tray callback, and
+        # that one toggles the panel instead of dismissing it.
+        self._pending_click = (x, y)
+        self.root.after(140, self._flush_click)
+
+    def _flush_click(self) -> None:
+        pending, self._pending_click = self._pending_click, None
+        if pending is None or self.flyout is None or not self.flyout.visible:
+            return
+        x, y = pending
+        left, top, right, bottom = self.flyout.rect()
+        if left <= x <= right and top <= y <= bottom:
+            return
+        self.flyout.hide()
+
+    def _toggle_flyout(self) -> None:
+        self._pending_click = None
+        if self.flyout is not None:
+            self.flyout.toggle()
+
+    def _show_menu(self) -> None:
+        if self.menu is None or self.tray is None:
+            return
+        x, y = self.tray.cursor_pos()
+        try:
+            self.menu.tk_popup(x, y)
+        finally:
+            self.menu.grab_release()
+
+    def show_main(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        if self.config.data.get("close_to_tray", True) and self.tray_ok:
+            self.flyout.hide() if self.flyout else None
+            self.root.withdraw()
+        else:
+            self.quit()
+
+    # ------------------------------------------------------------------
+    # values shared with the flyout
+    def brightness(self) -> int:
+        value = self.current.read()
+        if value < 0:
+            value = self.current.percent
+        return int(value)
+
+    def display_caption(self) -> str:
+        display = self.current
+        channel = (display.detail or display.method).split(" · ")[0]
+        return f"显示器 {self.index + 1} · {channel}"
+
+    def set_brightness(self, value: int, final: bool = True, source: str = "") -> None:
+        value = max(0, min(100, int(value)))
+        self.slider.set(value)
+        self._paint_value(value)
+        self._apply(value, final)
+        if source != "flyout" and self.flyout is not None and self.flyout.visible:
+            self.flyout.refresh()
+        if self.tray is not None:
+            self.tray.set_tooltip(f"Luma · {value}%")
+
+    # ------------------------------------------------------------------
     # display handling
     @property
     def current(self):
@@ -229,13 +342,10 @@ class LumaApp:
             self.config.save()
 
     def _on_slider(self, value: int, final: bool) -> None:
-        self._paint_value(value)
-        self._apply(value, final)
+        self.set_brightness(value, final, source="main")
 
     def _jump(self, value: int) -> None:
-        self.slider.set(value)
-        self._paint_value(value)
-        self._apply(value, True)
+        self.set_brightness(value, True, source="main")
 
     def _nudge(self, delta: int) -> None:
         value = max(0, min(100, self.slider.value + delta))
@@ -247,9 +357,24 @@ class LumaApp:
         try:
             while True:
                 action = self.events.get_nowait()
-                self._nudge(STEP if action == "up" else -STEP)
+                if action == "up":
+                    self._nudge(STEP)
+                elif action == "down":
+                    self._nudge(-STEP)
+                elif action == "tray-left":
+                    self._toggle_flyout()
+                elif action == "tray-right":
+                    self._show_menu()
+                elif action.startswith("click:"):
+                    try:
+                        cx, cy = action[6:].split(",")
+                        self._on_global_click(int(cx), int(cy))
+                    except ValueError:
+                        pass
         except queue.Empty:
             pass
+        if self.flyout is not None:
+            self.flyout.watch_cursor()
         self.root.after(80, self._poll_events)
 
     # ------------------------------------------------------------------
@@ -262,6 +387,11 @@ class LumaApp:
             self.hotkeys.stop()
         except Exception:
             pass
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
         try:
             self.manager.close()
         except Exception:

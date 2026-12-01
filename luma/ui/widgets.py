@@ -25,8 +25,8 @@ class PillButton(tk.Canvas):
     """Small rounded button used for presets and display tabs."""
 
     def __init__(self, master, text, command=None, width=54, height=26,
-                 active=False, font_size=9, **kwargs):
-        super().__init__(master, width=width, height=height, bg=theme.BG,
+                 active=False, font_size=9, bg=None, **kwargs):
+        super().__init__(master, width=width, height=height, bg=bg or theme.BG,
                          highlightthickness=0, bd=0, **kwargs)
         self._text = text
         self._command = command
@@ -78,8 +78,8 @@ class Slider(tk.Canvas):
     MIN = 0
     MAX = 100
 
-    def __init__(self, master, command=None, width=380, height=42, **kwargs):
-        super().__init__(master, width=width, height=height, bg=theme.BG,
+    def __init__(self, master, command=None, width=380, height=42, bg=None, **kwargs):
+        super().__init__(master, width=width, height=height, bg=bg or theme.BG,
                          highlightthickness=0, bd=0, **kwargs)
         self._value = 70
         self._command = command
