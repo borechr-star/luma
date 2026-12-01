@@ -14,6 +14,9 @@ DEFAULTS = {
     "last_index": 0,
     "hotkeys": True,
     "start_minimized": False,
+    "close_to_tray": True,
+    "flyout_enabled": True,
+    "tray_hint_shown": False,
 }
 
 
@@ -33,12 +36,19 @@ class Config:
             with open(self.path, "r", encoding="utf-8") as handle:
                 stored = json.load(handle)
             if isinstance(stored, dict):
+                self.data = dict(DEFAULTS)
+                self.data.update(stored)          # keep keys we do not know yet
                 levels = stored.get("levels")
                 if isinstance(levels, dict):
                     self.data["levels"] = {str(k): int(v) for k, v in levels.items()
                                            if isinstance(v, (int, float))}
+                else:
+                    self.data["levels"] = {}
                 self.data["last_index"] = int(stored.get("last_index", 0) or 0)
                 self.data["hotkeys"] = bool(stored.get("hotkeys", True))
+                self.data["close_to_tray"] = bool(stored.get("close_to_tray", True))
+                self.data["flyout_enabled"] = bool(stored.get("flyout_enabled", True))
+                self.data["tray_hint_shown"] = bool(stored.get("tray_hint_shown", False))
         except (OSError, ValueError):
             pass
 

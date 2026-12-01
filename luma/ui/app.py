@@ -60,6 +60,7 @@ class LumaApp:
         self.tray_ok = False
         self.menu: tk.Menu | None = None
         self._pending_click: tuple[int, int] | None = None
+        self.flyout_enabled = bool(self.config.data.get("flyout_enabled", True))
 
         self._build()
         self._apply_window_style()
@@ -166,6 +167,12 @@ class LumaApp:
                              font=(theme.FONT, 8), anchor="e")
         self.hint.pack(side="right")
 
+        self.flyout_toggle = PillButton(
+            footer, text="", width=84, height=22, font_size=8,
+            active=self.flyout_enabled, command=self._toggle_flyout_enabled)
+        self.flyout_toggle.pack(side="right", padx=(0, 12))
+        self._refresh_flyout_toggle()
+
     def _bind_keys(self) -> None:
         self.root.bind("<Up>", lambda _e: self._nudge(STEP))
         self.root.bind("<Right>", lambda _e: self._nudge(STEP))
@@ -187,12 +194,12 @@ class LumaApp:
                 bd=0, relief="flat", font=(theme.FONT, 9),
             )
             self.menu.add_command(label="打开主窗口", command=self.show_main)
-            self.menu.add_command(label="亮度浮窗", command=self._toggle_flyout)
+            self.menu.add_command(label=self._flyout_menu_label(), command=self._toggle_flyout_enabled)
             self.menu.add_command(label="任务栏图标设置", command=self.open_taskbar_settings)
             self.menu.add_separator()
             self.menu.add_command(label="恢复 100%", command=lambda: self.set_brightness(100, True))
             self.menu.add_separator()
-            self.menu.add_command(label="退出 Luma", command=self.quit)
+            self.menu.add_command(label="完全退出 Luma", command=self.quit)
 
             icon = asset_path("assets", "icon.ico")
             self.tray = TrayIcon(icon, tooltip=f"Luma · {self.brightness()}%",
@@ -245,8 +252,37 @@ class LumaApp:
 
     def _toggle_flyout(self) -> None:
         self._pending_click = None
+        if not self.flyout_enabled:
+            self.show_main()
+            return
         if self.flyout is not None:
             self.flyout.toggle()
+
+    def _flyout_menu_label(self) -> str:
+        return f"亮度浮窗：{'开' if self.flyout_enabled else '关'}"
+
+    def _toggle_flyout_enabled(self) -> None:
+        self._set_flyout_enabled(not self.flyout_enabled)
+
+    def _set_flyout_enabled(self, enabled: bool) -> None:
+        self.flyout_enabled = enabled
+        self.config.data["flyout_enabled"] = enabled
+        self.config.save()
+        if not enabled and self.flyout is not None:
+            self.flyout.hide()
+        if self.menu is not None:
+            try:
+                self.menu.entryconfigure(1, label=self._flyout_menu_label())
+            except Exception:
+                pass
+        self._refresh_flyout_toggle()
+
+    def _refresh_flyout_toggle(self) -> None:
+        if not hasattr(self, "flyout_toggle"):
+            return
+        self.flyout_toggle._text = f"浮窗 · {'开' if self.flyout_enabled else '关'}"
+        self.flyout_toggle.set_active(self.flyout_enabled)
+        self.flyout_toggle._render()
 
     def _show_menu(self) -> None:
         if self.menu is None or self.tray is None:
@@ -376,7 +412,10 @@ class LumaApp:
                 elif action == "down":
                     self._nudge(-STEP)
                 elif action == "tray-left":
-                    self._toggle_flyout()
+                    if self.flyout_enabled:
+                        self._toggle_flyout()
+                    else:
+                        self.show_main()
                 elif action == "tray-right":
                     self._show_menu()
                 elif action == "panel":
