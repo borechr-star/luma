@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import time
 from ctypes import byref
 from ctypes import wintypes as w
 from pathlib import Path
@@ -129,6 +130,18 @@ _shell32.Shell_NotifyIconW.restype = w.BOOL
 _kernel32.GetModuleHandleW.argtypes = [w.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = w.HMODULE
 
+_user32.RegisterWindowMessageW.argtypes = [w.LPCWSTR]
+_user32.RegisterWindowMessageW.restype = w.UINT
+# Broadcast when Explorer (re)starts; the icon has to be added again.
+_TASKBAR_CREATED = _user32.RegisterWindowMessageW("TaskbarCreated")
+
+_user32.SetTimer.argtypes = [w.HWND, ctypes.c_size_t, w.UINT, ctypes.c_void_p]
+_user32.SetTimer.restype = ctypes.c_size_t
+_user32.KillTimer.argtypes = [w.HWND, ctypes.c_size_t]
+WM_TIMER = 0x0113
+_READD_TIMER = 1
+_WATCH_TIMER = 2
+
 _CLASS_NAME = "LumaTrayHost"
 _class_registered = False
 _class_lock = threading.Lock()
@@ -160,6 +173,17 @@ _user32.CallNextHookEx.argtypes = [w.HANDLE, ctypes.c_int, w.WPARAM, w.LPARAM]
 _shell32.Shell_NotifyIconGetRect.argtypes = [ctypes.POINTER(_NOTIFYICONIDENTIFIER),
                                              ctypes.POINTER(w.RECT)]
 _shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
+
+
+def _debug(msg: str) -> None:  # pragma: no cover - only used while diagnosing
+    if not os.environ.get("LUMA_TRAY_DEBUG"):
+        return
+    try:
+        with open(os.path.join(os.environ.get("TEMP", "."), "luma_tray.log"),
+                  "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 
 def _wndproc(hwnd, message, wparam, lparam):  # pragma: no cover - Win32 callback
@@ -197,6 +221,7 @@ class TrayIcon:
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._data = None
+        self._readd_left = 0
         self._visible = False
         self._thread_id = 0
         self._hook = None
@@ -233,22 +258,12 @@ class TrayIcon:
             if not self._hwnd:
                 return
             self._hicon = self._load_icon()
-            data = _NOTIFYICONDATAW()
-            data.cbSize = ctypes.sizeof(data)
-            data.hWnd = self._hwnd
-            data.uID = 1
-            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-            data.uCallbackMessage = WM_TRAYICON
-            data.hIcon = self._hicon
-            data.szTip = self._tooltip[:127]
-            if not _shell32.Shell_NotifyIconW(NIM_ADD, byref(data)):
+            if not self._add_icon():
                 return
-            data.uVersion = NOTIFYICON_VERSION_4
-            _shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(data))
-            self._data = data
-            self._visible = True
-            self._read_rect()
             self._install_hook()
+            # The shell can drop our icon (Explorer restart, crash, theme switch).
+            # Watch it and put it back; otherwise the app silently loses its tray.
+            _user32.SetTimer(self._hwnd, _WATCH_TIMER, 3000, None)
         except Exception:
             self._visible = False
         finally:
@@ -263,6 +278,7 @@ class TrayIcon:
                 # shells put the mouse message in the low word of lParam.
                 code = msg.wParam & 0xFFFF
                 legacy = msg.lParam & 0xFFFF
+                _debug(f"trayicon wparam={code:#x} lparam={legacy:#x}")
                 if code in (NIN_SELECT, NIN_KEYSELECT) or legacy == WM_LBUTTONUP:
                     self._dispatch("left")
                 elif code == WM_CONTEXTMENU or legacy == WM_RBUTTONUP:
@@ -270,10 +286,63 @@ class TrayIcon:
                 elif legacy == WM_LBUTTONDBLCLK:
                     self._dispatch("double")
                 continue
+            if msg.message == _TASKBAR_CREATED:
+                # Explorer restarted: the shell dropped every icon, re-add ours.
+                # The new shell may not be ready for a moment, so retry on a timer.
+                self._visible = False
+                self._readd_left = 20
+                _user32.SetTimer(self._hwnd, _READD_TIMER, 500, None)
+                continue
+            if msg.message == WM_TIMER and msg.wParam == _READD_TIMER:
+                if self._add_icon() or self._readd_left <= 0:
+                    _user32.KillTimer(self._hwnd, _READD_TIMER)
+                else:
+                    self._readd_left -= 1
+                continue
+            if msg.message == WM_TIMER and msg.wParam == _WATCH_TIMER:
+                if not self._icon_present():
+                    self._add_icon()
+                continue
             _user32.TranslateMessage(byref(msg))
             _user32.DispatchMessageW(byref(msg))
 
     # ------------------------------------------------------------------
+    def _ident(self) -> "_NOTIFYICONIDENTIFIER":
+        ident = _NOTIFYICONIDENTIFIER()
+        ident.cbSize = ctypes.sizeof(ident)
+        ident.hWnd = self._hwnd
+        ident.uID = 1
+        return ident
+
+    def _icon_present(self) -> bool:
+        try:
+            rect = w.RECT()
+            return _shell32.Shell_NotifyIconGetRect(byref(self._ident()),
+                                                    byref(rect)) == 0
+        except Exception:
+            return True
+
+    def _add_icon(self) -> bool:
+        data = _NOTIFYICONDATAW()
+        data.cbSize = ctypes.sizeof(data)
+        data.hWnd = self._hwnd
+        data.uID = 1
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        data.uCallbackMessage = WM_TRAYICON
+        data.hIcon = self._hicon
+        data.szTip = self._tooltip[:127]
+        if not _shell32.Shell_NotifyIconW(NIM_ADD, byref(data)):
+            _debug(f"add failed err={ctypes.get_last_error()}")
+            self._visible = False
+            return False
+        _debug("add ok")
+        data.uVersion = NOTIFYICON_VERSION_4
+        _shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(data))
+        self._data = data
+        self._visible = True
+        self._read_rect()
+        return True
+
     def _read_rect(self) -> None:
         """Where the shell actually put the icon (it may live in the overflow)."""
 

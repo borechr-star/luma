@@ -14,6 +14,7 @@ from ..config import Config
 from ..displays import DisplayManager
 from ..hotkeys import HotkeyListener
 from . import theme
+from .dock import DockButton
 from .flyout import TrayFlyout
 from .tray import TrayIcon
 from .widgets import PillButton, Slider
@@ -61,6 +62,8 @@ class LumaApp:
         self.menu: tk.Menu | None = None
         self._pending_click: tuple[int, int] | None = None
         self.flyout_enabled = bool(self.config.data.get("flyout_enabled", True))
+        self.dock: DockButton | None = None
+        self.dock_enabled = bool(self.config.data.get("dock_enabled", True))
 
         self._build()
         self._apply_window_style()
@@ -195,6 +198,7 @@ class LumaApp:
             )
             self.menu.add_command(label="打开主窗口", command=self.show_main)
             self.menu.add_command(label=self._flyout_menu_label(), command=self._toggle_flyout_enabled)
+            self.menu.add_command(label=self._dock_menu_label(), command=self._toggle_dock)
             self.menu.add_command(label="任务栏图标设置", command=self.open_taskbar_settings)
             self.menu.add_separator()
             self.menu.add_command(label="恢复 100%", command=lambda: self.set_brightness(100, True))
@@ -214,6 +218,39 @@ class LumaApp:
                     "图标在任务栏的 ^ 折叠区里，拖到常显区域即可一直看到；Ctrl+Alt+B 也能直接调出亮度面板。"))
         except Exception:
             self.tray_ok = False
+        self._init_dock()
+
+    # ------------------------------------------------------------------
+    def _init_dock(self) -> None:
+        if not self.dock_enabled:
+            return
+        try:
+            self.dock = DockButton(self, on_left=self._toggle_flyout,
+                                   on_menu=self._show_menu_at, on_double=self.show_main)
+            self.dock.set_brightness(self.brightness())
+        except Exception:
+            self.dock = None
+
+    def _dock_menu_label(self) -> str:
+        return f"桌面按钮：{'开' if self.dock_enabled else '关'}"
+
+    def _toggle_dock(self) -> None:
+        self._set_dock_enabled(not self.dock_enabled)
+
+    def _set_dock_enabled(self, enabled: bool) -> None:
+        self.dock_enabled = enabled
+        self.config.data["dock_enabled"] = enabled
+        self.config.save()
+        if enabled and self.dock is None:
+            self._init_dock()
+        elif not enabled and self.dock is not None:
+            self.dock.destroy()
+            self.dock = None
+        if self.menu is not None:
+            try:
+                self.menu.entryconfigure(2, label=self._dock_menu_label())
+            except Exception:
+                pass
 
     def open_taskbar_settings(self) -> None:
         try:
@@ -235,6 +272,10 @@ class LumaApp:
             if tleft or ttop:
                 if tleft - 8 <= x <= tright + 8 and ttop - 8 <= y <= tbottom + 8:
                     return
+        rect = self._dock_rect()
+        if rect is not None:
+            if rect[0] - 8 <= x <= rect[2] + 8 and rect[1] - 8 <= y <= rect[3] + 8:
+                return
         # Wait a beat: a click on the tray icon also produces a tray callback, and
         # that one toggles the panel instead of dismissing it.
         self._pending_click = (x, y)
@@ -285,13 +326,38 @@ class LumaApp:
         self.flyout_toggle._render()
 
     def _show_menu(self) -> None:
-        if self.menu is None or self.tray is None:
+        self._show_menu_at(None, None)
+
+    def _show_menu_at(self, x=None, y=None) -> None:
+        if self.menu is None:
             return
-        x, y = self.tray.cursor_pos()
+        if x is None or y is None:
+            if self.tray is None:
+                return
+            x, y = self.tray.cursor_pos()
+        # Keep the popup fully on screen (it is opened from the bottom-right).
         try:
-            self.menu.tk_popup(x, y)
+            self.menu.update_idletasks()
+            width = self.menu.winfo_reqwidth()
+            height = self.menu.winfo_reqheight()
+            x = min(int(x), self.root.winfo_screenwidth() - width - 8)
+            y = min(int(y), self.root.winfo_screenheight() - height - 8)
+        except Exception:
+            pass
+        try:
+            self.menu.tk_popup(int(x), int(y))
         finally:
             self.menu.grab_release()
+
+    def _dock_rect(self):
+        if self.dock is None:
+            return None
+        try:
+            w = self.dock.window
+            return (w.winfo_rootx(), w.winfo_rooty(),
+                    w.winfo_rootx() + w.winfo_width(), w.winfo_rooty() + w.winfo_height())
+        except Exception:
+            return None
 
     def show_main(self) -> None:
         self.root.deiconify()
@@ -330,6 +396,8 @@ class LumaApp:
             self.flyout.refresh()
         if self.tray is not None:
             self.tray.set_tooltip(f"Luma · {value}%")
+        if self.dock is not None:
+            self.dock.set_brightness(value)
 
     # ------------------------------------------------------------------
     # display handling
@@ -447,6 +515,8 @@ class LumaApp:
                 self.tray.stop()
             except Exception:
                 pass
+        if self.dock is not None:
+            self.dock.destroy()
         try:
             self.manager.close()
         except Exception:

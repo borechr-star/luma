@@ -124,6 +124,10 @@ class TrayFlyout:
         self.app.set_brightness(value, True, source="flyout")
 
     def _on_enter(self, _event=None) -> None:
+        # A Toplevel can map at its previous position before the new geometry
+        # lands; that phantom <Enter> would make the panel close by itself.
+        if time.monotonic() - self._shown_at < 0.35:
+            return
         self._entered = True
         self._outside_hits = 0
 
@@ -174,8 +178,17 @@ class TrayFlyout:
         self.window.update_idletasks()
         left, top, right, bottom = _work_area()
         width, height = self.WIDTH, self.HEIGHT
+        clearance = 12
+        dock = getattr(self.app, "dock", None)
+        if dock is not None:
+            try:
+                # Keep the panel clear of the little dock button in the corner.
+                if dock.window.winfo_rootx() + dock.WIDTH > right - width:
+                    clearance += dock.HEIGHT + 8
+            except Exception:
+                pass
         x = max(left + 8, right - width - 12)
-        y = max(top + 8, bottom - height - 12)
+        y = max(top + 8, bottom - height - clearance)
         self.window.geometry(f"{width}x{height}+{x}+{y}")
         self.window.deiconify()
         self.window.lift()

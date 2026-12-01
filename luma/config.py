@@ -17,6 +17,8 @@ DEFAULTS = {
     "close_to_tray": True,
     "flyout_enabled": True,
     "tray_hint_shown": False,
+    "dock_enabled": True,
+    "dock_pos": None,
 }
 
 
@@ -49,6 +51,11 @@ class Config:
                 self.data["close_to_tray"] = bool(stored.get("close_to_tray", True))
                 self.data["flyout_enabled"] = bool(stored.get("flyout_enabled", True))
                 self.data["tray_hint_shown"] = bool(stored.get("tray_hint_shown", False))
+                self.data["dock_enabled"] = bool(stored.get("dock_enabled", True))
+                pos = stored.get("dock_pos")
+                self.data["dock_pos"] = ([int(pos[0]), int(pos[1])]
+                                         if isinstance(pos, (list, tuple)) and len(pos) == 2
+                                         else None)
         except (OSError, ValueError):
             pass
 
