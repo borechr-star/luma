@@ -59,6 +59,133 @@ _user32.EnumDisplayDevicesW.argtypes = [
 ]
 
 
+# -- DisplayConfig: which monitor is really being scanned out ------------
+_QDC_ONLY_ACTIVE_PATHS = 0x00000002
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", w.DWORD), ("HighPart", w.LONG)]
+
+
+class _PATH_SOURCE_INFO(ctypes.Structure):
+    _fields_ = [("adapterId", _LUID), ("id", w.DWORD), ("modeInfoIdx", w.DWORD),
+                ("statusFlags", w.DWORD)]
+
+
+class _RATIONALE(ctypes.Structure):
+    _fields_ = [("Numerator", w.DWORD), ("Denominator", w.DWORD)]
+
+
+class _PATH_TARGET_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID), ("id", w.DWORD), ("modeInfoIdx", w.DWORD),
+        ("outputTechnology", w.DWORD), ("rotation", w.DWORD), ("scaling", w.DWORD),
+        ("refreshRate", _RATIONALE), ("scanLineOrdering", w.DWORD),
+        ("targetAvailable", w.BOOL), ("statusFlags", w.DWORD),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+    _fields_ = [("sourceInfo", _PATH_SOURCE_INFO), ("targetInfo", _PATH_TARGET_INFO),
+                ("flags", w.DWORD)]
+
+
+class _DISPLAYCONFIG_MODE_INFO(ctypes.Structure):
+    _fields_ = [("infoType", w.DWORD), ("id", w.DWORD), ("adapterId", _LUID),
+                ("pad", ctypes.c_ulonglong * 4)]
+
+
+class _DEVICE_INFO_HEADER(ctypes.Structure):
+    _fields_ = [("type", w.DWORD), ("size", w.DWORD), ("adapterId", _LUID), ("id", w.DWORD)]
+
+
+class _TARGET_DEVICE_NAME(ctypes.Structure):
+    _fields_ = [
+        ("header", _DEVICE_INFO_HEADER), ("flags", w.DWORD), ("outputTechnology", w.DWORD),
+        ("edidManufactureId", w.WORD), ("edidProductCodeId", w.WORD),
+        ("connectorInstance", w.DWORD),
+        ("monitorFriendlyDeviceName", w.WCHAR * 64),
+        ("monitorDevicePath", w.WCHAR * 128),
+    ]
+
+
+class _SOURCE_DEVICE_NAME(ctypes.Structure):
+    _fields_ = [("header", _DEVICE_INFO_HEADER), ("viewGdiDeviceName", w.WCHAR * 32)]
+
+
+_user32.GetDisplayConfigBufferSizes.argtypes = [w.UINT, ctypes.POINTER(w.UINT), ctypes.POINTER(w.UINT)]
+_user32.QueryDisplayConfig.argtypes = [
+    w.UINT, ctypes.POINTER(w.UINT), ctypes.POINTER(_DISPLAYCONFIG_PATH_INFO),
+    ctypes.POINTER(w.UINT), ctypes.POINTER(_DISPLAYCONFIG_MODE_INFO), ctypes.c_void_p,
+]
+_user32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.c_void_p]
+
+
+def _uid_from_path(path: str) -> str:
+    """``\\\\?\\DISPLAY#HKM2380#5&..&UID4352#{guid}`` -> ``UID4352``."""
+
+    if not path:
+        return ""
+    marker = path.find("UID")
+    if marker < 0:
+        return ""
+    digits = ""
+    for char in path[marker + 3:]:
+        if char.isdigit():
+            digits += char
+        else:
+            break
+    return f"UID{digits}" if digits else ""
+
+
+def _active_target_map() -> dict[str, str]:
+    """Map GDI device name -> UID of the monitor actually being displayed.
+
+    ``EnumDisplayDevices(gdi, 0)`` returns the *first* child monitor, which on a
+    laptop with a closed lid is the internal panel even though the external one
+    is the active target. DisplayConfig knows the truth.
+    """
+
+    result: dict[str, str] = {}
+    try:
+        paths_count, modes_count = w.UINT(), w.UINT()
+        if _user32.GetDisplayConfigBufferSizes(
+            _QDC_ONLY_ACTIVE_PATHS, byref(paths_count), byref(modes_count)
+        ) != 0 or not paths_count.value:
+            return result
+        paths = (_DISPLAYCONFIG_PATH_INFO * paths_count.value)()
+        modes = (_DISPLAYCONFIG_MODE_INFO * max(1, modes_count.value))()
+        if _user32.QueryDisplayConfig(
+            _QDC_ONLY_ACTIVE_PATHS, byref(paths_count), paths,
+            byref(modes_count), modes, None
+        ) != 0:
+            return result
+
+        for index in range(paths_count.value):
+            source = _SOURCE_DEVICE_NAME()
+            source.header.type = 1  # GET_SOURCE_NAME
+            source.header.size = ctypes.sizeof(source)
+            source.header.adapterId = paths[index].sourceInfo.adapterId
+            source.header.id = paths[index].sourceInfo.id
+            if _user32.DisplayConfigGetDeviceInfo(byref(source)) != 0:
+                continue
+
+            target = _TARGET_DEVICE_NAME()
+            target.header.type = 2  # GET_TARGET_NAME
+            target.header.size = ctypes.sizeof(target)
+            target.header.adapterId = paths[index].targetInfo.adapterId
+            target.header.id = paths[index].targetInfo.id
+            if _user32.DisplayConfigGetDeviceInfo(byref(target)) != 0:
+                continue
+
+            uid = _uid_from_path(target.monitorDevicePath or "")
+            if uid and source.viewGdiDeviceName:
+                result[source.viewGdiDeviceName.upper()] = uid.upper()
+    except Exception:
+        return result
+    return result
+
+
 def _uid_of_device(gdi_name: str) -> str:
     """Extract the ``UIDxxxx`` token of a monitor from its GDI device name."""
 
@@ -84,6 +211,7 @@ def _uid_of_device(gdi_name: str) -> str:
 def _rect_to_uid() -> dict[tuple[int, int, int, int], str]:
     mapping: dict[tuple[int, int, int, int], str] = {}
     handles: list[tuple[int, int, int, int, str]] = []
+    active = _active_target_map()
 
     def _callback(hmon, hdc, lprc, data):
         rect = (lprc.contents.left, lprc.contents.top,
@@ -98,7 +226,8 @@ def _rect_to_uid() -> dict[tuple[int, int, int, int], str]:
 
     _user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(_callback), 0)
     for left, top, right, bottom, name in handles:
-        mapping[(left, top, right, bottom)] = _uid_of_device(name)
+        uid = active.get((name or "").upper(), "") or _uid_of_device(name)
+        mapping[(left, top, right, bottom)] = uid
     return mapping
 
 
@@ -210,11 +339,19 @@ class DisplayManager:
         uids = _rect_to_uid()
 
         panels = enumerate_wmi_panels()
-        panel_uids = {
-            panel.instance_name.split("_")[0].split("&")[-1].upper()
-            for panel in panels
-        }
-        panel_uids = {token for token in panel_uids if token.startswith("UID")}
+        active_uids = set(_active_target_map().values())
+
+        def _panel_uid(panel) -> str:
+            # InstanceName: DISPLAY\CSW1652\5&61340b0&0&UID4357_0
+            token = panel.instance_name.split("_")[0].split("&")[-1].upper()
+            return token if token.startswith("UID") else ""
+
+        if active_uids:
+            # Hide the internal panel while it is not scanned out (lid closed):
+            # adjusting it would look like "nothing happens".
+            panels = [panel for panel in panels if _panel_uid(panel) in active_uids]
+
+        panel_uids = {_panel_uid(panel) for panel in panels if _panel_uid(panel)}
 
         for index, monitor in enumerate(enumerate_ddc_monitors(force=self.force)):
             monitor.uid = uids.get(monitor.rect, "")
