@@ -32,8 +32,9 @@ class LumaApp:
     WIDTH = 428
     HEIGHT = 340
 
-    def __init__(self, manager: DisplayManager | None = None, force: bool = True) -> None:
-        self.manager = manager or DisplayManager(force=force)
+    def __init__(self, manager: DisplayManager | None = None, force: bool = True,
+                 soft_mode: str = "auto") -> None:
+        self.manager = manager or DisplayManager(force=force, soft_mode=soft_mode)
         if not len(self.manager):
             raise RuntimeError("没有找到可调节的显示器")
 

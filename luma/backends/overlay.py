@@ -179,17 +179,30 @@ class _OverlayWindow:
 
 
 class OverlayDimmer:
-    """Software dimmer that paints a translucent black layer."""
+    """Software dimmer that paints a translucent black layer.
+
+    The window is created lazily: when the gamma path is available we never
+    put a topmost window on the desktop at all.
+    """
 
     method = "软件遮罩"
 
     def __init__(self, rect: tuple[int, int, int, int] | None = None) -> None:
-        self._window = _OverlayWindow(rect or _primary_rect())
+        self._rect = rect or _primary_rect()
+        self._window: _OverlayWindow | None = None
         self._percent = 100
+
+    def _ensure(self) -> _OverlayWindow | None:
+        if self._window is None:
+            window = _OverlayWindow(self._rect)
+            if not window.alive:
+                return None
+            self._window = window
+        return self._window
 
     @property
     def supported(self) -> bool:
-        return self._window.alive
+        return self._window.alive if self._window is not None else True
 
     def _alpha_for(self, percent: int) -> int:
         return int(round((100 - max(0, min(100, percent))) * MAX_ALPHA / 100.0))
@@ -199,17 +212,23 @@ class OverlayDimmer:
 
     def set_percent(self, value: int) -> bool:
         value = max(0, min(100, int(value)))
-        if not self._window.alive:
+        if value >= 100 and self._window is None:
+            self._percent = value
+            return True
+        window = self._ensure()
+        if window is None or not window.alive:
             return False
-        self._window.set_alpha(self._alpha_for(value))
+        window.set_alpha(self._alpha_for(value))
         self._percent = value
         return True
 
     def close(self) -> None:
         try:
-            self._window.close()
+            if self._window is not None:
+                self._window.close()
         except Exception:
             pass
+        self._window = None
         self._percent = 100
 
 

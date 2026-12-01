@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from .backends.ddc import DdcMonitor, enumerate_ddc_monitors
 from .backends.gamma import GammaDimmer
+from .backends.matrix import MatrixDimmer
 from .backends.overlay import OverlayDimmer
 from .backends.wmi import enumerate_wmi_panels
 
@@ -208,8 +209,10 @@ def _uid_of_device(gdi_name: str) -> str:
     return f"UID{digits}" if digits else ""
 
 
-def _rect_to_uid() -> dict[tuple[int, int, int, int], str]:
-    mapping: dict[tuple[int, int, int, int], str] = {}
+def _rect_info() -> dict[tuple[int, int, int, int], tuple[str, str]]:
+    """rect -> (UID, GDI device name such as ``\\\\.\\DISPLAY1``)."""
+
+    mapping: dict[tuple[int, int, int, int], tuple[str, str]] = {}
     handles: list[tuple[int, int, int, int, str]] = []
     active = _active_target_map()
 
@@ -227,18 +230,39 @@ def _rect_to_uid() -> dict[tuple[int, int, int, int], str]:
     _user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(_callback), 0)
     for left, top, right, bottom, name in handles:
         uid = active.get((name or "").upper(), "") or _uid_of_device(name)
-        mapping[(left, top, right, bottom)] = uid
+        mapping[(left, top, right, bottom)] = (uid, name or "")
     return mapping
 
 
 class HybridDimmer:
-    """Hardware channel when available, overlay otherwise."""
+    """Hardware first, then a software channel that really covers everything.
 
-    def __init__(self, hardware: DdcMonitor | None, software: OverlayDimmer) -> None:
+    Order for a screen without working DDC:
+
+    1. full-screen colour matrix  - survives taskbar previews, taskbar, everything
+    2. gamma ramp                 - per monitor, but some GPUs ignore it
+    3. black overlay window       - last resort, DWM thumbnails sit above it
+    """
+
+    def __init__(self, hardware: DdcMonitor | None, matrix: MatrixDimmer,
+                 gamma: GammaDimmer, overlay: OverlayDimmer,
+                 soft_mode: str = "auto") -> None:
         self.hardware = hardware
-        self.software = software
-        self._active = "hardware" if hardware is not None and hardware.hardware_ready else "software"
+        self.matrix = matrix
+        self.gamma = gamma
+        self.overlay = overlay
+        self.soft_mode = soft_mode
+        self.allow_matrix = True
+        if hardware is not None and hardware.hardware_ready:
+            self._active = "hardware"
+        elif soft_mode == "auto" and matrix.supported:
+            self._active = "matrix"
+        elif soft_mode != "overlay" and gamma.supported:
+            self._active = "gamma"
+        else:
+            self._active = "overlay"
 
+    # -- labels --------------------------------------------------------
     @property
     def method(self) -> str:
         if self._active == "hardware" and self.hardware is not None:
@@ -249,37 +273,79 @@ class HybridDimmer:
     def detail(self) -> str:
         if self._active == "hardware" and self.hardware is not None:
             return f"{self.hardware.channel or 'DDC'} · 硬件"
+        if self._active == "matrix":
+            return "全屏色彩矩阵 · 兼容模式"
+        if self._active == "gamma":
+            return "Gamma 曲线 · 兼容模式"
         return "黑色遮罩 · 兼容模式"
 
+    def disable_matrix(self) -> None:
+        """Multi-monitor desktops need per-screen dimming, the matrix is global."""
+
+        self.allow_matrix = False
+        if self._active == "matrix":
+            self.matrix.reset()
+            self._active = "gamma" if self.gamma.supported else "overlay"
+
+    # -- value ---------------------------------------------------------
     def get_percent(self) -> int:
         if self._active == "hardware" and self.hardware is not None:
             value = self.hardware.get_percent()
             if value >= 0:
                 return value
-        return self.software.get_percent()
+        return {"matrix": self.matrix, "gamma": self.gamma,
+                "overlay": self.overlay}[self._active].get_percent()
+
+    def _quiet_others(self, keep: str) -> None:
+        for name, backend in (("matrix", self.matrix), ("gamma", self.gamma),
+                             ("overlay", self.overlay)):
+            if name == keep:
+                continue
+            try:
+                backend.set_percent(100)
+            except Exception:
+                pass
 
     def set_percent(self, value: int) -> bool:
         value = max(0, min(100, int(value)))
         if self.hardware is not None and self.hardware.set_percent(value):
             if self._active != "hardware":
-                self.software.set_percent(100)
                 self._active = "hardware"
+                self._quiet_others("hardware")
             return True
-        ok = self.software.set_percent(value)
-        if ok:
-            self._active = "software"
-        return ok
+
+        order = []
+        if self.soft_mode == "overlay":
+            order = ["overlay"]
+        elif self.soft_mode == "gamma":
+            order = ["gamma", "overlay"]
+        else:
+            if self.allow_matrix and self.matrix.supported:
+                order = ["matrix", "gamma", "overlay"]
+            else:
+                order = ["gamma", "overlay"]
+
+        for name in order:
+            backend = {"matrix": self.matrix, "gamma": self.gamma,
+                       "overlay": self.overlay}[name]
+            try:
+                ok = backend.set_percent(value)
+            except Exception:
+                ok = False
+            if ok:
+                self._active = name
+                self._quiet_others(name)
+                return True
+        return False
 
     def close(self) -> None:
-        if self.hardware is not None:
+        for backend in (self.hardware, self.matrix, self.gamma, self.overlay):
+            if backend is None:
+                continue
             try:
-                self.hardware.close()
+                backend.close()
             except Exception:
                 pass
-        try:
-            self.software.close()
-        except Exception:
-            pass
 
 
 @dataclass
@@ -327,8 +393,9 @@ class Display:
 class DisplayManager:
     """Keeps the list of displays and the currently selected one."""
 
-    def __init__(self, force: bool = True) -> None:
+    def __init__(self, force: bool = True, soft_mode: str = "auto") -> None:
         self.force = force
+        self.soft_mode = soft_mode
         self.displays: list[Display] = []
         self.refresh()
 
@@ -336,7 +403,8 @@ class DisplayManager:
     def refresh(self) -> None:
         self.close()
         displays: list[Display] = []
-        uids = _rect_to_uid()
+        info_map = _rect_info()
+        uids = {rect: uid for rect, (uid, _device) in info_map.items()}
 
         panels = enumerate_wmi_panels()
         active_uids = set(_active_target_map().values())
@@ -373,14 +441,21 @@ class DisplayManager:
                 )
                 continue
 
-            hybrid = HybridDimmer(monitor, OverlayDimmer(monitor.rect))
+            gdi_device = info_map.get(monitor.rect, ("", ""))[1]
+            hybrid = HybridDimmer(
+                monitor,
+                MatrixDimmer(),
+                GammaDimmer(gdi_device or None),
+                OverlayDimmer(monitor.rect),
+                soft_mode=self.soft_mode,
+            )
             displays.append(
                 Display(
                     key=f"soft:{index}:{monitor.uid or monitor.description}",
                     name=monitor.description,
                     method="软件调光",
                     backend=hybrid,
-                    detail="黑色遮罩 · 兼容模式",
+                    detail=hybrid.detail,
                 )
             )
 
@@ -411,6 +486,15 @@ class DisplayManager:
                         detail="Gamma ramp",
                     )
                 )
+
+        if len(displays) > 1:
+            # The colour matrix covers the whole desktop, so it can only serve
+            # one brightness value. With several screens we keep per-screen
+            # control instead.
+            for display in displays:
+                disable = getattr(display.backend, "disable_matrix", None)
+                if disable:
+                    disable()
 
         for position, display in enumerate(displays, start=1):
             current = display.read()

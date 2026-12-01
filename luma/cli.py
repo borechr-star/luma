@@ -24,6 +24,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="打印每块屏的 DDC/CI 诊断（能力位、VCP 码、失败原因）")
     parser.add_argument("--no-force", action="store_true",
                         help="关闭强制兼容：DDC 握手失败的屏幕不参与接管")
+    parser.add_argument("--overlay", action="store_true",
+                        help="软件调光改用黑色遮罩（默认走全屏色彩矩阵）")
+    parser.add_argument("--gamma", action="store_true",
+                        help="软件调光改用 Gamma 曲线")
+    parser.add_argument("--fix-gamma", action="store_true",
+                        help="把之前被意外留在显卡上的调暗曲线恢复成正常值")
     parser.add_argument("-q", "--quiet", action="store_true", help="不输出额外信息")
     parser.add_argument("-v", "--version", action="store_true", help="显示版本号")
     return parser
@@ -33,11 +39,39 @@ def _print_displays(manager) -> None:
     print(f"{APP_NAME} v{__version__} - 检测到 {len(manager)} 个显示器")
     for index, display in enumerate(manager.displays):
         print(f"  [{index}] {display.name}")
-        print(f"      通道: {display.method}   当前亮度: {display.read()}%")
+        channel = f"{display.method} · {display.detail}" if display.detail else display.method
+        print(f"      通道: {channel}   当前亮度: {display.read()}%")
 
 
 def _hex(value: int) -> str:
     return f"0x{int(value) & 0xFFFFFFFF:08X}"
+
+
+_instance_handle = None
+
+
+def _fix_gamma() -> int:
+    from .backends.gamma import restore_saved_ramps
+
+    fixed = restore_saved_ramps()
+    print(f"已恢复 {fixed} 块屏幕的 Gamma 曲线" if fixed else "没有需要恢复的记录")
+    return 0
+
+
+def _acquire_single_instance() -> bool:
+    """Refuse a second GUI instance: two dimmers fight over the same screen."""
+
+    from . import single
+
+    if single.acquire():
+        return True
+    try:
+        import ctypes
+
+        ctypes.WinDLL("user32").MessageBoxW(None, "Luma 已经在运行了。", "Luma", 0x40)
+    except Exception:
+        pass
+    return False
 
 
 def _print_diagnostics() -> int:
@@ -86,21 +120,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.diag:
         return _print_diagnostics()
 
+    if args.fix_gamma:
+        return _fix_gamma()
+
     force = not args.no_force
+    if args.overlay:
+        soft_mode = "overlay"
+    elif args.gamma:
+        soft_mode = "gamma"
+    else:
+        soft_mode = "auto"
     wants_cli = args.list or args.get is not None or args.set is not None
 
     if not wants_cli:
         from .ui.app import LumaApp
 
+        if not _acquire_single_instance():
+            return 0
         try:
-            return LumaApp(force=force).run()
+            return LumaApp(force=force, soft_mode=soft_mode).run()
         except Exception as error:  # pragma: no cover - GUI start-up guard
             print(f"启动界面失败: {error}", file=sys.stderr)
             return 1
 
     from .displays import DisplayManager
 
-    manager = DisplayManager(force=force)
+    manager = DisplayManager(force=force, soft_mode=soft_mode)
     if not len(manager):
         print("没有找到可调节的显示器", file=sys.stderr)
         return 2
