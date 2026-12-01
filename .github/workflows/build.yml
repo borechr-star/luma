@@ -30,16 +30,21 @@ jobs:
       - name: Smoke test
         run: |
           python -c "import os, sys; size = os.path.getsize('dist/Luma.exe'); print(f'Luma.exe = {size/1048576:.1f} MB'); sys.exit(0 if size > 5_000_000 else 1)"
+          python -c "import os, sys; size = os.path.getsize('dist/Luma-cli.exe'); print(f'Luma-cli.exe = {size/1048576:.1f} MB'); sys.exit(0 if size > 5_000_000 else 1)"
 
       - uses: actions/upload-artifact@v4
         with:
           name: Luma-exe
-          path: dist/Luma.exe
+          path: |
+            dist/Luma.exe
+            dist/Luma-cli.exe
           if-no-files-found: error
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Luma.exe
+          files: |
+            dist/Luma.exe
+            dist/Luma-cli.exe
           generate_release_notes: true

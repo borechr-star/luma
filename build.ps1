@@ -22,6 +22,12 @@ try {
     if (-not (Test-Path $exe)) { throw "missing $exe" }
     $size = [math]::Round((Get-Item $exe).Length / 1MB, 1)
     Write-Host "==> dist\Luma.exe ($size MB)"
+
+    $cli = Join-Path $root "dist\Luma-cli.exe"
+    if (Test-Path $cli) {
+        $cliSize = [math]::Round((Get-Item $cli).Length / 1MB, 1)
+        Write-Host "==> dist\Luma-cli.exe ($cliSize MB)"
+    }
 }
 finally {
     Pop-Location

@@ -37,3 +37,23 @@ exe = EXE(
     icon='assets/icon.ico',
     version='packaging/version_info.txt',
 )
+
+# Console twin: same payload, but attached to the shell so that
+# `Luma-cli.exe --diag` prints synchronously and can be piped.
+exe_cli = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name='Luma-cli',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    runtime_tmpdir=None,
+    console=True,
+    disable_windowed_traceback=False,
+    icon='assets/icon.ico',
+    version='packaging/version_info.txt',
+)

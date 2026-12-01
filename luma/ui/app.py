@@ -32,8 +32,8 @@ class LumaApp:
     WIDTH = 428
     HEIGHT = 340
 
-    def __init__(self, manager: DisplayManager | None = None) -> None:
-        self.manager = manager or DisplayManager()
+    def __init__(self, manager: DisplayManager | None = None, force: bool = True) -> None:
+        self.manager = manager or DisplayManager(force=force)
         if not len(self.manager):
             raise RuntimeError("没有找到可调节的显示器")
 
@@ -219,6 +219,8 @@ class LumaApp:
             self._last_write = now
             if ok:
                 display.percent = value
+                display.sync_labels()
+                self.status.configure(text=f"{display.method} · {display.detail}")
             else:
                 self.status.configure(text=f"{display.method} · 写入失败，尝试刷新")
         if final:
