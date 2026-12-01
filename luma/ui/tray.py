@@ -26,10 +26,18 @@ WM_COMMAND = 0x0111
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONDBLCLK = 0x0203
+WM_CONTEXTMENU = 0x007B
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
+NIM_SETVERSION = 0x00000004
+
+# NOTIFYICON_VERSION_4: the shell reports clicks through wParam instead of
+# lParam, and Windows 11 uses it for icons living in the overflow flyout.
+NOTIFYICON_VERSION_4 = 4
+NIN_SELECT = 0x0400
+NIN_KEYSELECT = 0x0401
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
@@ -235,6 +243,8 @@ class TrayIcon:
             data.szTip = self._tooltip[:127]
             if not _shell32.Shell_NotifyIconW(NIM_ADD, byref(data)):
                 return
+            data.uVersion = NOTIFYICON_VERSION_4
+            _shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(data))
             self._data = data
             self._visible = True
             self._read_rect()
@@ -249,12 +259,15 @@ class TrayIcon:
         msg = _MSG()
         while _user32.GetMessageW(byref(msg), None, 0, 0) > 0:
             if msg.message == WM_TRAYICON:
-                code = msg.lParam & 0xFFFF
-                if code == WM_LBUTTONUP:
+                # Version 4 carries the notification code in wParam, legacy
+                # shells put the mouse message in the low word of lParam.
+                code = msg.wParam & 0xFFFF
+                legacy = msg.lParam & 0xFFFF
+                if code in (NIN_SELECT, NIN_KEYSELECT) or legacy == WM_LBUTTONUP:
                     self._dispatch("left")
-                elif code == WM_RBUTTONUP:
+                elif code == WM_CONTEXTMENU or legacy == WM_RBUTTONUP:
                     self._dispatch("right")
-                elif code == WM_LBUTTONDBLCLK:
+                elif legacy == WM_LBUTTONDBLCLK:
                     self._dispatch("double")
                 continue
             _user32.TranslateMessage(byref(msg))
@@ -306,6 +319,21 @@ class TrayIcon:
         self._data.uFlags = NIF_TIP
         try:
             _shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._data))
+        except Exception:
+            pass
+
+    def notify(self, title: str, text: str) -> None:
+        """Show a balloon from the icon (used once to explain the overflow area)."""
+
+        if not self._data or not self._hwnd:
+            return
+        try:
+            self._data.uFlags = NIF_INFO
+            self._data.szInfoTitle = title[:63]
+            self._data.szInfo = text[:255]
+            self._data.dwInfoFlags = 0x00000001  # NIIF_INFO
+            _shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._data))
+            self._data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         except Exception:
             pass
 

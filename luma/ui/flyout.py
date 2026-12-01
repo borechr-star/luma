@@ -87,9 +87,13 @@ class TrayFlyout:
         header.pack(fill="x", padx=18, pady=(14, 0))
         tk.Label(header, text="亮度", bg=theme.SURFACE, fg=theme.MUTED,
                  font=(theme.FONT, 9)).pack(side="left")
+        close = tk.Label(header, text="✕", bg=theme.SURFACE, fg=theme.FAINT,
+                         font=(theme.FONT, 9), cursor="hand2")
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda _e: self.hide())
         self.name_label = tk.Label(header, text="", bg=theme.SURFACE, fg=theme.FAINT,
                                    font=(theme.FONT, 8), anchor="e")
-        self.name_label.pack(side="right")
+        self.name_label.pack(side="right", padx=(0, 10))
 
         value_row = tk.Frame(outer, bg=theme.SURFACE)
         value_row.pack(fill="x", padx=18, pady=(2, 0))

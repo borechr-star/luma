@@ -188,6 +188,7 @@ class LumaApp:
             )
             self.menu.add_command(label="打开主窗口", command=self.show_main)
             self.menu.add_command(label="亮度浮窗", command=self._toggle_flyout)
+            self.menu.add_command(label="任务栏图标设置", command=self.open_taskbar_settings)
             self.menu.add_separator()
             self.menu.add_command(label="恢复 100%", command=lambda: self.set_brightness(100, True))
             self.menu.add_separator()
@@ -198,8 +199,21 @@ class LumaApp:
                                  dispatch=lambda action: self.events.put(f"tray-{action}"),
                                  on_click=lambda x, y: self.events.put(f"click:{x},{y}"))
             self.tray_ok = self.tray.start()
+            if self.tray_ok and not self.config.data.get("tray_hint_shown", False):
+                self.config.data["tray_hint_shown"] = True
+                self.config.save()
+                self.root.after(600, lambda: self.tray.notify(
+                    "Luma 已在任务栏运行",
+                    "图标在任务栏的 ^ 折叠区里，拖到常显区域即可一直看到；Ctrl+Alt+B 也能直接调出亮度面板。"))
         except Exception:
             self.tray_ok = False
+
+    def open_taskbar_settings(self) -> None:
+        try:
+            import os
+            os.startfile("ms-settings:taskbar")
+        except Exception:
+            pass
 
     def _on_global_click(self, x: int, y: int) -> None:
         """Dismiss the flyout when the user clicks anywhere but the panel or icon."""
@@ -365,6 +379,8 @@ class LumaApp:
                     self._toggle_flyout()
                 elif action == "tray-right":
                     self._show_menu()
+                elif action == "panel":
+                    self._toggle_flyout()
                 elif action.startswith("click:"):
                     try:
                         cx, cy = action[6:].split(",")
