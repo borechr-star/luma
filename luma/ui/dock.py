@@ -62,7 +62,6 @@ class DockButton:
         self.canvas.bind("<B1-Motion>", self._motion)
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Button-3>", self._menu)
-        self.canvas.bind("<Double-Button-1>", lambda _e: self._on_double())
 
         saved = app.config.data.get("dock_pos")
         if isinstance(saved, (list, tuple)) and len(saved) == 2:

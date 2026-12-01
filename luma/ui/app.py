@@ -68,6 +68,9 @@ class LumaApp:
         self._build()
         self._apply_window_style()
         self._center()
+        # 1.3.4: there is no main window any more. The root is only the hidden
+        # owner of the menu / flyout; the tray icon and the dock button are the UI.
+        self.root.withdraw()
 
         if self.config.data.get("hotkeys", True):
             self.hotkey_ok = self.hotkeys.start()
@@ -196,7 +199,6 @@ class LumaApp:
                 activebackground=theme.SURFACE_HI, activeforeground=theme.TEXT,
                 bd=0, relief="flat", font=(theme.FONT, 9),
             )
-            self.menu.add_command(label="打开主窗口", command=self.show_main)
             self.menu.add_command(label=self._flyout_menu_label(), command=self._toggle_flyout_enabled)
             self.menu.add_command(label=self._dock_menu_label(), command=self._toggle_dock)
             self.menu.add_command(label="任务栏图标设置", command=self.open_taskbar_settings)
@@ -214,8 +216,8 @@ class LumaApp:
                 self.config.data["tray_hint_shown"] = True
                 self.config.save()
                 self.root.after(600, lambda: self.tray.notify(
-                    "Luma 已在任务栏运行",
-                    "图标在任务栏的 ^ 折叠区里，拖到常显区域即可一直看到；Ctrl+Alt+B 也能直接调出亮度面板。"))
+                    "Luma 已在后台运行",
+                    "点屏幕右下角的 ☀ 按钮调亮度；右键它可退出。Ctrl+Alt+B 也能直接开面板。"))
         except Exception:
             self.tray_ok = False
         self._init_dock()
@@ -248,7 +250,7 @@ class LumaApp:
             self.dock = None
         if self.menu is not None:
             try:
-                self.menu.entryconfigure(2, label=self._dock_menu_label())
+                self.menu.entryconfigure(1, label=self._dock_menu_label())
             except Exception:
                 pass
 
@@ -294,10 +296,24 @@ class LumaApp:
     def _toggle_flyout(self) -> None:
         self._pending_click = None
         if not self.flyout_enabled:
-            self.show_main()
             return
         if self.flyout is not None:
             self.flyout.toggle()
+
+    def open_panel(self) -> None:
+        if not self.flyout_enabled:
+            return
+        if self.flyout is not None and not self.flyout.visible:
+            self.flyout.show()
+
+    def cycle_display(self) -> None:
+        if len(self.manager) < 2:
+            return
+        self._select((self.index + 1) % len(self.manager))
+        if self.flyout is not None:
+            self.flyout.refresh()
+        if self.dock is not None:
+            self.dock.set_brightness(self.brightness())
 
     def _flyout_menu_label(self) -> str:
         return f"亮度浮窗：{'开' if self.flyout_enabled else '关'}"
@@ -313,7 +329,7 @@ class LumaApp:
             self.flyout.hide()
         if self.menu is not None:
             try:
-                self.menu.entryconfigure(1, label=self._flyout_menu_label())
+                self.menu.entryconfigure(0, label=self._flyout_menu_label())
             except Exception:
                 pass
         self._refresh_flyout_toggle()
@@ -360,12 +376,7 @@ class LumaApp:
             return None
 
     def show_main(self) -> None:
-        self.root.deiconify()
-        self.root.lift()
-        try:
-            self.root.focus_force()
-        except Exception:
-            pass
+        self.open_panel()
 
     def _on_close(self) -> None:
         if self.config.data.get("close_to_tray", True) and self.tray_ok:
@@ -430,6 +441,8 @@ class LumaApp:
         self.config.data["last_index"] = self.index
         if not initial:
             self.config.save()
+        if getattr(self, "dock", None) is not None:
+            self.dock.set_brightness(value)
 
     def _paint_value(self, value: int) -> None:
         self.hero.itemconfigure(self._num_id, text=str(int(value)))
@@ -480,10 +493,7 @@ class LumaApp:
                 elif action == "down":
                     self._nudge(-STEP)
                 elif action == "tray-left":
-                    if self.flyout_enabled:
-                        self._toggle_flyout()
-                    else:
-                        self.show_main()
+                    self._toggle_flyout()
                 elif action == "tray-right":
                     self._show_menu()
                 elif action == "panel":

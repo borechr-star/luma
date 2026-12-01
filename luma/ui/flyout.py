@@ -76,7 +76,10 @@ class TrayFlyout:
         self._entered = False
         self._build()
         self.window.bind("<Escape>", lambda _e: self.hide())
-        self.window.bind("<Enter>", self._on_enter)
+        self.window.bind("<Left>", lambda _e: self._step(-5))
+        self.window.bind("<Right>", lambda _e: self._step(5))
+        self.window.bind("<Home>", lambda _e: self._jump(100))
+        self.window.bind("<End>", lambda _e: self._jump(0))
 
     # ------------------------------------------------------------------
     def _build(self) -> None:
@@ -92,8 +95,9 @@ class TrayFlyout:
         close.pack(side="right")
         close.bind("<Button-1>", lambda _e: self.hide())
         self.name_label = tk.Label(header, text="", bg=theme.SURFACE, fg=theme.FAINT,
-                                   font=(theme.FONT, 8), anchor="e")
+                                   font=(theme.FONT, 8), anchor="e", cursor="hand2")
         self.name_label.pack(side="right", padx=(0, 10))
+        self.name_label.bind("<Button-1>", lambda _e: self.app.cycle_display())
 
         value_row = tk.Frame(outer, bg=theme.SURFACE)
         value_row.pack(fill="x", padx=18, pady=(2, 0))
@@ -123,20 +127,19 @@ class TrayFlyout:
         self.value_label.configure(text=str(value))
         self.app.set_brightness(value, True, source="flyout")
 
+    def _step(self, delta: int) -> None:
+        self._jump(max(0, min(100, self.slider.value + delta)))
+
     def _on_enter(self, _event=None) -> None:
-        # A Toplevel can map at its previous position before the new geometry
-        # lands; that phantom <Enter> would make the panel close by itself.
-        if time.monotonic() - self._shown_at < 0.35:
-            return
         self._entered = True
         self._outside_hits = 0
 
     def watch_cursor(self) -> bool:
         """Hide once the pointer has left a panel the user actually entered."""
 
-        if not self._visible or self.slider._drag or not self._entered:
+        if not self._visible or self.slider._drag:
             return self._visible
-        if time.monotonic() - self._shown_at < 0.4:
+        if time.monotonic() - self._shown_at < 0.35:
             return self._visible
         try:
             x, y = self.window.winfo_pointerxy()
@@ -147,8 +150,14 @@ class TrayFlyout:
         except Exception:
             return self._visible
         if left <= x <= right and top <= y <= bottom:
+            # Polling, not <Enter>: a Toplevel can emit a phantom Enter while it
+            # is still moving to its final position, and that used to close the
+            # panel right after opening it.
+            self._entered = True
             self._outside_hits = 0
             return True
+        if not self._entered:
+            return self._visible
         self._outside_hits += 1
         if self._outside_hits >= 5:      # ~0.4 s after leaving the panel
             self.hide()
