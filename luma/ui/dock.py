@@ -1,9 +1,10 @@
-"""A small always-on-top brightness button that lives next to the taskbar.
+"""A small brightness button that lives next to the taskbar.
 
 Windows 11 likes to bury new notification-area icons in the ``^`` overflow,
 and some shells never deliver clicks for them.  This button is our own window,
 so it is always visible and always clickable: left click opens the brightness
 panel, right click opens the same menu as the tray icon (including "quit").
+It deliberately stays out of the topmost band, so any real window can cover it.
 """
 
 from __future__ import annotations
@@ -27,9 +28,6 @@ _gdi32.CreateRoundRectRgn.restype = w.HRGN
 _gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
 _user32.SetWindowRgn.argtypes = [w.HWND, w.HRGN, w.BOOL]
 
-_HWND_TOPMOST = -1
-_SWP = 0x0001 | 0x0002 | 0x0010 | 0x0040  # NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW
-
 
 class DockButton:
     WIDTH = 116
@@ -45,7 +43,6 @@ class DockButton:
 
         self.window = tk.Toplevel(app.root)
         self.window.overrideredirect(True)
-        self.window.attributes("-topmost", True)
         self.window.configure(bg=theme.SURFACE)
 
         self.canvas = tk.Canvas(self.window, width=self.WIDTH, height=self.HEIGHT,
@@ -71,9 +68,7 @@ class DockButton:
             x = right - self.WIDTH - 18
             y = bottom - self.HEIGHT - 12
         self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
-        self.window.bind("<Map>", lambda _e: self._raise())
         self.window.after(30, self._shape)
-        self.window.after(80, self._raise)
 
     # ------------------------------------------------------------------
     def _shape(self) -> None:
@@ -81,13 +76,6 @@ class DockButton:
             hwnd = _user32.GetParent(self.window.winfo_id())
             region = _gdi32.CreateRoundRectRgn(0, 0, self.WIDTH + 1, self.HEIGHT + 1, 18, 18)
             _user32.SetWindowRgn(hwnd, region, True)
-        except Exception:
-            pass
-
-    def _raise(self) -> None:
-        try:
-            hwnd = _user32.GetParent(self.window.winfo_id())
-            _user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP)
         except Exception:
             pass
 

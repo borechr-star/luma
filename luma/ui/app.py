@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import queue
 import sys
 import time
@@ -16,11 +17,23 @@ from ..hotkeys import HotkeyListener
 from . import theme
 from .dock import DockButton
 from .flyout import TrayFlyout
+from .popup import PopupMenu
 from .tray import TrayIcon
 from .widgets import PillButton, Slider
 
 PRESETS = (25, 50, 75, 100)
 STEP = 5
+
+
+def _dbg(msg: str) -> None:
+    if not os.environ.get("LUMA_TRAY_DEBUG"):
+        return
+    try:
+        with open(os.path.join(os.environ.get("TEMP", "."), "luma_click.log"),
+                  "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 
 def asset_path(*parts: str) -> Path:
@@ -59,7 +72,8 @@ class LumaApp:
         self.flyout: TrayFlyout | None = None
         self.tray: TrayIcon | None = None
         self.tray_ok = False
-        self.menu: tk.Menu | None = None
+        self.menu: PopupMenu | None = None
+        self._menu_box: tuple[int, int, int, int] | None = None
         self._pending_click: tuple[int, int] | None = None
         self.flyout_enabled = bool(self.config.data.get("flyout_enabled", True))
         self.dock: DockButton | None = None
@@ -194,19 +208,6 @@ class LumaApp:
     def _init_tray(self) -> None:
         try:
             self.flyout = TrayFlyout(self)
-            self.menu = tk.Menu(
-                self.root, tearoff=0, bg=theme.SURFACE, fg=theme.TEXT,
-                activebackground=theme.SURFACE_HI, activeforeground=theme.TEXT,
-                bd=0, relief="flat", font=(theme.FONT, 9),
-            )
-            self.menu.add_command(label=self._flyout_menu_label(), command=self._toggle_flyout_enabled)
-            self.menu.add_command(label=self._dock_menu_label(), command=self._toggle_dock)
-            self.menu.add_command(label="任务栏图标设置", command=self.open_taskbar_settings)
-            self.menu.add_separator()
-            self.menu.add_command(label="恢复 100%", command=lambda: self.set_brightness(100, True))
-            self.menu.add_separator()
-            self.menu.add_command(label="完全退出 Luma", command=self.quit)
-
             icon = asset_path("assets", "icon.ico")
             self.tray = TrayIcon(icon, tooltip=f"Luma · {self.brightness()}%",
                                  dispatch=lambda action: self.events.put(f"tray-{action}"),
@@ -248,11 +249,6 @@ class LumaApp:
         elif not enabled and self.dock is not None:
             self.dock.destroy()
             self.dock = None
-        if self.menu is not None:
-            try:
-                self.menu.entryconfigure(1, label=self._dock_menu_label())
-            except Exception:
-                pass
 
     def open_taskbar_settings(self) -> None:
         try:
@@ -261,8 +257,30 @@ class LumaApp:
         except Exception:
             pass
 
+    def _menu_rect(self):
+        """Screen box of the posted popup menu, or None when it is not up."""
+
+        return self._menu_box
+
+    def _unpost_menu(self) -> None:
+        self._menu_box = None
+        menu, self.menu = self.menu, None
+        if menu is None:
+            return
+        try:
+            menu.destroy()
+        except Exception:
+            pass
+
     def _on_global_click(self, x: int, y: int) -> None:
-        """Dismiss the flyout when the user clicks anywhere but the panel or icon."""
+        """Dismiss the flyout / menu when the user clicks elsewhere."""
+
+        _dbg(f"click {x},{y} box={self._menu_box}")
+        rect = self._menu_rect()
+        if rect is not None:
+            if not (rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]):
+                self._unpost_menu()
+            return
 
         if self.flyout is None or not self.flyout.visible:
             return
@@ -295,6 +313,7 @@ class LumaApp:
 
     def _toggle_flyout(self) -> None:
         self._pending_click = None
+        self._unpost_menu()
         if not self.flyout_enabled:
             return
         if self.flyout is not None:
@@ -327,11 +346,6 @@ class LumaApp:
         self.config.save()
         if not enabled and self.flyout is not None:
             self.flyout.hide()
-        if self.menu is not None:
-            try:
-                self.menu.entryconfigure(0, label=self._flyout_menu_label())
-            except Exception:
-                pass
         self._refresh_flyout_toggle()
 
     def _refresh_flyout_toggle(self) -> None:
@@ -344,26 +358,31 @@ class LumaApp:
     def _show_menu(self) -> None:
         self._show_menu_at(None, None)
 
+    def _menu_items(self):
+        return [
+            (self._flyout_menu_label(), self._toggle_flyout_enabled),
+            (self._dock_menu_label(), self._toggle_dock),
+            ("任务栏图标设置", self.open_taskbar_settings),
+            None,
+            ("恢复 100%", lambda: self.set_brightness(100, True)),
+            None,
+            ("完全退出 Luma", self.quit),
+        ]
+
     def _show_menu_at(self, x=None, y=None) -> None:
-        if self.menu is None:
-            return
         if x is None or y is None:
             if self.tray is None:
                 return
             x, y = self.tray.cursor_pos()
-        # Keep the popup fully on screen (it is opened from the bottom-right).
+        self._unpost_menu()
         try:
-            self.menu.update_idletasks()
-            width = self.menu.winfo_reqwidth()
-            height = self.menu.winfo_reqheight()
-            x = min(int(x), self.root.winfo_screenwidth() - width - 8)
-            y = min(int(y), self.root.winfo_screenheight() - height - 8)
-        except Exception:
-            pass
-        try:
-            self.menu.tk_popup(int(x), int(y))
-        finally:
-            self.menu.grab_release()
+            self.menu = PopupMenu(self.root, self._menu_items(),
+                                  on_close=lambda: setattr(self, "_menu_box", None))
+            self._menu_box = self.menu.post(int(x), int(y))
+        except Exception as exc:
+            _dbg(f"menu: error {exc!r}")
+            self._menu_box = None
+            self.menu = None
 
     def _dock_rect(self):
         if self.dock is None:
@@ -488,6 +507,13 @@ class LumaApp:
         try:
             while True:
                 action = self.events.get_nowait()
+                if os.environ.get("LUMA_TRAY_DEBUG"):
+                    try:
+                        with open(os.path.join(os.environ.get("TEMP", "."), "luma_click.log"),
+                                  "a", encoding="utf-8") as fh:
+                            fh.write(f"{time.strftime('%H:%M:%S')} ev {action}\n")
+                    except Exception:
+                        pass
                 if action == "up":
                     self._nudge(STEP)
                 elif action == "down":
@@ -506,8 +532,19 @@ class LumaApp:
                         pass
         except queue.Empty:
             pass
-        if self.flyout is not None:
-            self.flyout.watch_cursor()
+        except Exception as exc:  # a broken action must not stop the pump
+            if os.environ.get("LUMA_TRAY_DEBUG"):
+                try:
+                    with open(os.path.join(os.environ.get("TEMP", "."), "luma_click.log"),
+                              "a", encoding="utf-8") as fh:
+                        fh.write(f"{time.strftime('%H:%M:%S')} poll error {exc!r}\n")
+                except Exception:
+                    pass
+        try:
+            if self.flyout is not None:
+                self.flyout.watch_cursor()
+        except Exception:
+            pass
         self.root.after(80, self._poll_events)
 
     # ------------------------------------------------------------------

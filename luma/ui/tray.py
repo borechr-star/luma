@@ -37,6 +37,7 @@ NIM_SETVERSION = 0x00000004
 # NOTIFYICON_VERSION_4: the shell reports clicks through wParam instead of
 # lParam, and Windows 11 uses it for icons living in the overflow flyout.
 NOTIFYICON_VERSION_4 = 4
+_ICON_UID = int(os.environ.get("LUMA_TRAY_UID", "19541"))  # 0x4C55, unique per icon
 NIN_SELECT = 0x0400
 NIN_KEYSELECT = 0x0401
 NIF_MESSAGE = 0x00000001
@@ -174,6 +175,27 @@ _shell32.Shell_NotifyIconGetRect.argtypes = [ctypes.POINTER(_NOTIFYICONIDENTIFIE
                                              ctypes.POINTER(w.RECT)]
 _shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
 
+# --- overflow flyout hit test -------------------------------------------------
+# Windows 11 keeps icons we add inside the "show hidden icons" flyout.  The
+# shell sometimes registers such an icon but never posts the click message
+# back, so the icon looks dead.  We therefore recognise clicks on our own icon
+# ourselves: the flyout window class below exists only while the panel is
+# open, and Shell_NotifyIconGetRect then reports the cell the icon occupies.
+_OVERFLOW_CLASS = "TopLevelWindowForOverflowXamlIsland"
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT),
+                ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
+
+
+_user32.FindWindowW.argtypes = [w.LPCWSTR, w.LPCWSTR]
+_user32.FindWindowW.restype = w.HWND
+_user32.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
+_user32.MonitorFromPoint.restype = w.HANDLE
+_user32.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(_MONITORINFO)]
+_user32.GetMonitorInfoW.restype = w.BOOL
+
 
 def _debug(msg: str) -> None:  # pragma: no cover - only used while diagnosing
     if not os.environ.get("LUMA_TRAY_DEBUG"):
@@ -227,6 +249,8 @@ class TrayIcon:
         self._hook = None
         self._hook_ref = None
         self._tray_rect = (0, 0, 0, 0)
+        self._flyout_rect: tuple[int, int, int, int] | None = None
+        self._stop = threading.Event()
 
     # ------------------------------------------------------------------
     @property
@@ -261,6 +285,9 @@ class TrayIcon:
             if not self._add_icon():
                 return
             self._install_hook()
+            if self._on_click is not None:
+                threading.Thread(target=self._watch_rect, name="LumaFlyoutWatch",
+                                 daemon=True).start()
             # The shell can drop our icon (Explorer restart, crash, theme switch).
             # Watch it and put it back; otherwise the app silently loses its tray.
             _user32.SetTimer(self._hwnd, _WATCH_TIMER, 3000, None)
@@ -311,7 +338,7 @@ class TrayIcon:
         ident = _NOTIFYICONIDENTIFIER()
         ident.cbSize = ctypes.sizeof(ident)
         ident.hWnd = self._hwnd
-        ident.uID = 1
+        ident.uID = _ICON_UID
         return ident
 
     def _icon_present(self) -> bool:
@@ -326,7 +353,7 @@ class TrayIcon:
         data = _NOTIFYICONDATAW()
         data.cbSize = ctypes.sizeof(data)
         data.hWnd = self._hwnd
-        data.uID = 1
+        data.uID = _ICON_UID
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         data.uCallbackMessage = WM_TRAYICON
         data.hIcon = self._hicon
@@ -350,7 +377,7 @@ class TrayIcon:
             ident = _NOTIFYICONIDENTIFIER()
             ident.cbSize = ctypes.sizeof(ident)
             ident.hWnd = self._hwnd
-            ident.uID = 1
+            ident.uID = _ICON_UID
             rect = w.RECT()
             if _shell32.Shell_NotifyIconGetRect(byref(ident), byref(rect)) == 0:
                 self._tray_rect = (rect.left, rect.top, rect.right, rect.bottom)
@@ -358,23 +385,91 @@ class TrayIcon:
             pass
 
     def _install_hook(self) -> None:
-        if self._on_click is None:
+        if self._on_click is None or os.environ.get("LUMA_NO_HOOK"):
+            _debug("hook skipped")
             return
         try:
             self._hook_ref = _HOOKPROC(self._mouse_proc)
             self._hook = _user32.SetWindowsHookExW(
                 WH_MOUSE_LL, self._hook_ref, _kernel32.GetModuleHandleW(None), 0)
-        except Exception:
+            _debug(f"hook={'ok' if self._hook else 'fail err=' + str(ctypes.get_last_error())}")
+        except Exception as exc:
             self._hook = None
+            _debug(f"hook error {exc!r}")
 
     def _mouse_proc(self, code, wparam, lparam):  # pragma: no cover - Win32 callback
         try:
             if code >= 0 and wparam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
                 info = ctypes.cast(lparam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                self._on_click(info.pt.x, info.pt.y)
+                x, y = info.pt.x, info.pt.y
+                if wparam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN) and self._hit_icon(x, y):
+                    # The shell does not always forward clicks for icons living
+                    # in the overflow flyout, so act on the click here and stop
+                    # it from reaching the shell (no duplicate menu).
+                    self._dispatch("left" if wparam == WM_LBUTTONDOWN else "right")
+                    return 1
+                if self._on_click is not None:
+                    self._on_click(x, y)
         except Exception:
             pass
         return _user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _fresh_rect(self) -> tuple[int, int, int, int] | None:
+        """The icon cell reported by the shell, or None when it is unusable.
+
+        A hidden icon reports the chevron cell on the taskbar, and the shell can
+        lag a frame behind right after the flyout opens, so anything whose
+        bottom edge sits in the taskbar is rejected here.
+        """
+
+        try:
+            rect = w.RECT()
+            if _shell32.Shell_NotifyIconGetRect(byref(self._ident()), byref(rect)) != 0:
+                return None
+            if rect.right <= rect.left or rect.bottom <= rect.top:
+                return None
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(mi)
+            point = w.POINT(rect.left + 2, rect.top + 2)
+            mon = _user32.MonitorFromPoint(point, 2)  # nearest
+            if not _user32.GetMonitorInfoW(mon, byref(mi)):
+                return None
+            if rect.bottom > mi.rcWork.bottom:
+                return None
+            return (rect.left, rect.top, rect.right, rect.bottom)
+        except Exception:
+            return None
+
+    def _watch_rect(self) -> None:
+        """Track the icon cell while the overflow flyout is on screen."""
+
+        while not self._stop.wait(0.15):
+            try:
+                if not _user32.FindWindowW(_OVERFLOW_CLASS, None):
+                    self._flyout_rect = None
+                    continue
+                fresh = self._fresh_rect()
+                if fresh:
+                    self._flyout_rect = fresh
+            except Exception:
+                pass
+
+    def _hit_icon(self, x: int, y: int) -> bool:
+        """True when (x, y) lands on our own icon inside the overflow flyout."""
+
+        if not self._hwnd or not self._visible:
+            return False
+        if not _user32.FindWindowW(_OVERFLOW_CLASS, None):
+            self._flyout_rect = None
+            return False
+        rect = self._fresh_rect() or self._flyout_rect
+        if not rect:
+            return False
+        self._flyout_rect = rect
+        left, top, right, bottom = rect
+        ok = left <= x < right and top <= y < bottom
+        _debug(f"hit pt=({x},{y}) rect={rect} ok={ok}")
+        return ok
 
     def tray_rect(self) -> tuple[int, int, int, int]:
         return self._tray_rect
@@ -415,6 +510,7 @@ class TrayIcon:
         return (point.x, point.y)
 
     def stop(self) -> None:
+        self._stop.set()
         if self._hook:
             try:
                 _user32.UnhookWindowsHookEx(self._hook)
@@ -438,3 +534,4 @@ class TrayIcon:
                 _user32.DestroyIcon(self._hicon)
             except Exception:
                 pass
+
